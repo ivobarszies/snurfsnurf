@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: netlify-index-deploy
+  group: snurfsnurf
   cancel-in-progress: false
 
 jobs:
