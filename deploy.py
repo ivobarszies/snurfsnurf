@@ -4,7 +4,6 @@ import os
 import time
 import tempfile
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import requests
 
@@ -12,13 +11,19 @@ import requests
 
 NETLIFY_TOKEN = os.environ["NETLIFY_TOKEN"]
 
-# These are the two websites from which index.html is downloaded.
-SITE_DOMAINS = [
-    "infinityessentials-art4.netlify.app",
-    "infinityessentials-movingart4.netlify.app",
+# Each pair: (download URL hostname, Netlify destination site name)
+SITES = [
+    (
+        "infinityessentials-art4.netlify.app",
+        "infinityessentials-art4",
+    ),
+    (
+        "infinityessentials-movingart4.netlify.app",
+        "infinityessentials-movingart4",
+    ),
 ]
 
-# The ONLY text replacement.
+# The ONLY replacement allowed
 OLD_TEXT = b"infinityessentials.netlify"
 NEW_TEXT = b"infinity-essentials.netlify"
 
@@ -32,85 +37,25 @@ HEADERS = {
 # ============================================
 
 
-def get_site_id(session, domain):
-    """Find the real Netlify site ID belonging to this domain."""
+def process_site(session, source_domain, destination_name):
 
-    page = 1
+    print("\n==================================", flush=True)
+    print(f"SOURCE: {source_domain}", flush=True)
+    print(f"DESTINATION: {destination_name}", flush=True)
+    print("==================================", flush=True)
 
-    while True:
+    # Netlify accepts the site slug in place of its site ID.
+    site_api = f"{API_BASE}/sites/{destination_name}"
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+
+        temp = Path(temp_dir)
+        original_file = temp / "index.html"
+        modified_file = temp / "modified_index.html"
+
+        # 1. Download from the full .netlify.app address.
         response = session.get(
-            f"{API_BASE}/sites",
-            params={"per_page": 100, "page": page},
-            timeout=30,
-        )
-        response.raise_for_status()
-
-        sites = response.json()
-
-        for site in sites:
-            possible_domains = [
-                site.get("url"),
-                site.get("ssl_url"),
-                site.get("custom_domain"),
-            ]
-
-            possible_domains.extend(site.get("domain_aliases") or [])
-
-            for value in possible_domains:
-                if not value:
-                    continue
-
-                if "://" not in value:
-                    value = "https://" + value
-
-                hostname = urlsplit(value).hostname
-
-                if hostname and hostname.lower() == domain.lower():
-                    return site["id"]
-
-        if len(sites) < 100:
-            break
-
-        page += 1
-
-    raise RuntimeError(
-        f"Could not find Netlify site for {domain}. "
-        "Check that your token has access to this site."
-    )
-
-
-def get_current_files(session, site_id):
-    """Get the existing deployed file manifest."""
-
-    response = session.get(
-        f"{API_BASE}/sites/{site_id}/files",
-        timeout=30,
-    )
-    response.raise_for_status()
-
-    return {
-        item["path"]: item["sha"]
-        for item in response.json()
-    }
-
-
-def process_one_site(session, domain):
-    print(f"\n========== STARTING {domain} ==========", flush=True)
-
-    site_id = get_site_id(session, domain)
-    print(f"Found Netlify site ID: {site_id}", flush=True)
-
-    # A separate temporary folder is created and automatically
-    # deleted before the next website is processed.
-    with tempfile.TemporaryDirectory() as temp_folder:
-
-        temp_path = Path(temp_folder)
-        original_path = temp_path / "index.html"
-        modified_path = temp_path / "modified_index.html"
-
-        # 1. Download this website's OWN published index.html.
-        response = session.get(
-            f"https://{domain}/index.html",
+            f"https://{source_domain}/index.html",
             timeout=60,
         )
         response.raise_for_status()
@@ -118,68 +63,76 @@ def process_one_site(session, domain):
         original_html = response.content
 
         if not original_html.strip():
-            raise RuntimeError(f"Downloaded index.html is empty: {domain}")
+            raise RuntimeError("Downloaded index.html is empty.")
 
-        original_path.write_bytes(original_html)
+        original_file.write_bytes(original_html)
 
-        print("Downloaded this website's index.html", flush=True)
+        print("Downloaded original index.html", flush=True)
 
         # 2. Replace ONLY the requested text.
-        updated_html = original_html.replace(OLD_TEXT, NEW_TEXT)
+        count = original_html.count(OLD_TEXT)
 
-        replacement_count = original_html.count(OLD_TEXT)
-
-        print(f"Replacements made: {replacement_count}", flush=True)
-
-        if replacement_count == 0:
+        if count == 0:
             raise RuntimeError(
-                f"Text '{OLD_TEXT.decode()}' was not found in "
-                f"{domain}/index.html. No deployment was made."
+                f"Text not found in {source_domain}: "
+                f"{OLD_TEXT.decode()}"
             )
 
-        modified_path.write_bytes(updated_html)
+        updated_html = original_html.replace(
+            OLD_TEXT,
+            NEW_TEXT,
+        )
 
-        # Confirm no other bytes were changed.
-        expected_html = original_html.replace(OLD_TEXT, NEW_TEXT)
+        modified_file.write_bytes(updated_html)
 
-        if updated_html != expected_html:
-            raise RuntimeError("Unexpected HTML modification detected.")
+        print(f"Replacements: {count}", flush=True)
 
-        # 3. Get the existing deployed files.
-        current_files = get_current_files(session, site_id)
+        # 3. Retrieve the destination site's existing file manifest.
+        response = session.get(
+            f"{site_api}/files",
+            timeout=45,
+        )
+        response.raise_for_status()
+
+        current_files = {
+            item["path"]: item["sha"]
+            for item in response.json()
+        }
 
         if "/index.html" not in current_files:
             raise RuntimeError(
-                f"/index.html not found in Netlify file list for {domain}"
+                f"Destination {destination_name} has no /index.html"
             )
 
         print(
-            f"Existing deployed files: {len(current_files)}",
+            f"Existing files preserved: {len(current_files)}",
             flush=True,
         )
 
-        # 4. Keep every existing file and change ONLY index.html's hash.
+        # 4. Change only the index.html hash.
         new_sha = hashlib.sha1(updated_html).hexdigest()
 
-        files_digest = current_files.copy()
-        files_digest["/index.html"] = new_sha
+        manifest = current_files.copy()
+        manifest["/index.html"] = new_sha
 
-        # 5. Create the new Netlify deployment.
+        # 5. Create deploy on the destination site.
         response = session.post(
-            f"{API_BASE}/sites/{site_id}/deploys",
-            json={"files": files_digest},
+            f"{site_api}/deploys",
+            json={"files": manifest},
             timeout=60,
         )
         response.raise_for_status()
 
         deploy = response.json()
         deploy_id = deploy["id"]
+
+        print(f"Deploy created: {deploy_id}", flush=True)
+
+        # 6. Upload only the changed index.html if required.
         required = deploy.get("required", [])
 
-        print(f"Created deploy: {deploy_id}", flush=True)
-
-        # 6. Upload ONLY the changed index.html if requested by Netlify.
         if new_sha in required:
+
             response = session.put(
                 f"{API_BASE}/deploys/{deploy_id}/files/index.html",
                 headers={
@@ -191,17 +144,18 @@ def process_one_site(session, domain):
             response.raise_for_status()
 
             print("Updated index.html uploaded.", flush=True)
+
         else:
             print(
-                "Netlify already has this file content; "
-                "no upload required.",
+                "Netlify already has the required file content.",
                 flush=True,
             )
 
-        # 7. Wait until this website's deployment is ready.
-        print("Waiting for deployment to finish...", flush=True)
+        # 7. Wait for this deployment to finish.
+        print("Waiting for deployment...", flush=True)
 
         for attempt in range(90):
+
             response = session.get(
                 f"{API_BASE}/deploys/{deploy_id}",
                 timeout=30,
@@ -212,44 +166,48 @@ def process_one_site(session, domain):
 
             if state == "ready":
                 print(
-                    f"SUCCESS: https://{domain}",
+                    f"SUCCESS: {destination_name}",
                     flush=True,
                 )
                 break
 
             if state in ("error", "failed"):
                 raise RuntimeError(
-                    f"Netlify deployment failed for {domain}: {state}"
+                    f"Deployment failed: {destination_name}, "
+                    f"state={state}"
                 )
 
             time.sleep(2)
 
         else:
             raise TimeoutError(
-                f"Deployment timed out for {domain}"
+                f"Deployment timed out: {destination_name}"
             )
 
-    # Temporary folder and its files have now been deleted.
-    print(f"CLEANUP COMPLETE: {domain}", flush=True)
-    print(f"========== FINISHED {domain} ==========", flush=True)
+    # Temporary folder is automatically deleted here.
+    print(f"CLEANUP COMPLETE: {destination_name}", flush=True)
 
 
 def main():
+
     if not NETLIFY_TOKEN.strip():
         raise RuntimeError("NETLIFY_TOKEN is empty.")
 
     with requests.Session() as session:
+
         session.headers.update(HEADERS)
 
-        # IMPORTANT: Sequential processing.
-        # Site 2 cannot start until site 1 has finished and cleaned up.
-        for domain in SITE_DOMAINS:
-            process_one_site(session, domain)
+        # Strictly sequential: second site starts only after
+        # first deployment has finished and temporary files are gone.
+        for source_domain, destination_name in SITES:
 
-    print(
-        "\nALL TWO WEBSITES SUCCESSFULLY PROCESSED!",
-        flush=True,
-    )
+            process_site(
+                session,
+                source_domain,
+                destination_name,
+            )
+
+    print("\nBOTH DEPLOYMENTS COMPLETED!", flush=True)
 
 
 if __name__ == "__main__":
